@@ -398,4 +398,80 @@ public class UwuAospCompatibilityTest {
         assertFalse(DockColors.sceneFace("org.uwuaosp.clock.ClockControllerImpl"));
         assertFalse(DockColors.sceneFace("com.example.clock.FakeRenderer"));
     }
+
+    // --- StateProperty fixtures (R8-inlined Kotlin delegated properties) ---
+    interface FakeState<T> { T getValue(); }
+    static class FakeBoolState implements FakeState<Boolean> {
+        boolean v;
+        FakeBoolState(boolean v) { this.v = v; }
+        @Override public Boolean getValue() { return v; }
+    }
+    static class FakeListState implements FakeState<List<String>> {
+        List<String> v;
+        FakeListState(List<String> v) { this.v = v; }
+        @Override public List<String> getValue() { return v; }
+    }
+    static class FakeIntState {
+        int v;
+        FakeIntState(int v) { this.v = v; }
+        public int getIntValue() { return v; }
+    }
+    static class GetterOwner {
+        public boolean isMediaVisible() { return true; }
+        public List<String> getCards() { return List.of("a"); }
+        public int getCurrentIndex() { return 2; }
+    }
+    static class DelegateOwner {
+        private final FakeState<Boolean> isMediaVisible$delegate = new FakeBoolState(true);
+        private final FakeState<List<String>> cards$delegate = new FakeListState(List.of("x", "y"));
+        private final Object currentIndex$delegate = new FakeIntState(1);
+    }
+    static class PlainFieldOwner {
+        private final List<String> latestVersion = List.of("plain");
+        private final int latestCurrentIndex = 3;
+    }
+
+    @Test public void statePropertyHandlesMethodDelegateAndPlainFieldFallbacks() throws Exception {
+        // Method getters
+        SceneMedia.StateProperty mVis = SceneMedia.StateProperty.resolve(
+                GetterOwner.class, "isMediaVisible", "isMediaVisible$delegate", "isMediaVisible", FakeState.class);
+        assertEquals("method", mVis.source);
+        assertTrue(mVis.isAvailable());
+        assertEquals(Boolean.TRUE, mVis.read(new GetterOwner()));
+
+        // R8-inlined $delegate fields
+        SceneMedia.StateProperty dVis = SceneMedia.StateProperty.resolve(
+                DelegateOwner.class, "isMediaVisible", "isMediaVisible$delegate", "isMediaVisible", FakeState.class);
+        assertEquals("delegate", dVis.source);
+        assertNull(dVis.getter);
+        assertEquals(Boolean.TRUE, dVis.read(new DelegateOwner()));
+
+        SceneMedia.StateProperty dCards = SceneMedia.StateProperty.resolve(
+                DelegateOwner.class, "getCards", "cards$delegate", "cards", FakeState.class);
+        assertEquals("delegate", dCards.source);
+        assertEquals(List.of("x", "y"), dCards.read(new DelegateOwner()));
+
+        SceneMedia.StateProperty dIdx = SceneMedia.StateProperty.resolve(
+                DelegateOwner.class, "getCurrentIndex", "currentIndex$delegate", "currentIndex", FakeState.class);
+        assertEquals("delegate", dIdx.source);
+        assertEquals(1, dIdx.read(new DelegateOwner()));
+
+        // Plain field fallbacks
+        SceneMedia.StateProperty fCards = SceneMedia.StateProperty.resolve(
+                PlainFieldOwner.class, "getCards", "cards$delegate", "latestVersion", FakeState.class);
+        assertEquals("field", fCards.source);
+        assertEquals(List.of("plain"), fCards.read(new PlainFieldOwner()));
+
+        SceneMedia.StateProperty fIdx = SceneMedia.StateProperty.resolve(
+                PlainFieldOwner.class, "getCurrentIndex", "currentIndex$delegate", "latestCurrentIndex", FakeState.class);
+        assertEquals("field", fIdx.source);
+        assertEquals(3, fIdx.read(new PlainFieldOwner()));
+
+        // Missing property
+        SceneMedia.StateProperty missing = SceneMedia.StateProperty.resolve(
+                Object.class, "isMediaVisible", "isMediaVisible$delegate", "isMediaVisible", FakeState.class);
+        assertEquals("none", missing.source);
+        assertFalse(missing.isAvailable());
+        assertNull(missing.read(new Object()));
+    }
 }

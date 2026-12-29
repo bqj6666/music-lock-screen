@@ -168,6 +168,9 @@ def check(apk,aapt2=None):
         ui+'scene.shared.model.Scenes',
         'com.android.compose.animation.scene.content.state.TransitionState$Idle',
         'androidx.compose.runtime.SnapshotMutableFloatStateImpl',
+        ui+'keyguard.ui.viewmodel.KeyguardMediaViewModel',
+        media+'viewmodel.MediaViewModel',
+        compose+'layout.LayoutCoordinatesKt',
         media+'viewmodel.MediaCardViewModel',
         ui+'media.remedia.domain.model.MediaSessionModel',
         ui+'media.remedia.data.model.MediaDataModel',
@@ -209,6 +212,28 @@ def check(apk,aapt2=None):
         expected.append((ui+'statusbar.notification.row.NotificationBackgroundView','getActualHeight()I'))
         if not has_any(found,bg_opts): missing.append((ui+'statusbar.notification.row.NotificationBackgroundView','getActualHeight()I'))
     if mode is stock:
+        kmvm=ui+'keyguard.ui.viewmodel.KeyguardMediaViewModel'
+        kmvm_members=found.get(kmvm,set())
+        expected.append((kmvm,'isMediaVisible or isMediaVisible$delegate'))
+        if not any(m=='isMediaVisible()Z' or m.startswith('isMediaVisible$delegate ') for m in kmvm_members):
+            missing.append((kmvm,'isMediaVisible or isMediaVisible$delegate'))
+        expected.append((kmvm,'mediaUiBehavior'))
+        if 'mediaUiBehavior Lcom/android/systemui/media/remedia/ui/compose/MediaUiBehavior;' not in kmvm_members:
+            missing.append((kmvm,'mediaUiBehavior'))
+        mvm=media+'viewmodel.MediaViewModel'
+        mvm_members=found.get(mvm,set())
+        expected.append((mvm,'getCards() or cards$delegate'))
+        if not any(m=='getCards()Ljava/util/List;' or m.startswith('cards$delegate ') for m in mvm_members):
+            missing.append((mvm,'getCards() or cards$delegate'))
+        expected.append((mvm,'getCurrentIndex() or currentIndex$delegate'))
+        if not any(m=='getCurrentIndex()I' or m.startswith('currentIndex$delegate ') for m in mvm_members):
+            missing.append((mvm,'getCurrentIndex() or currentIndex$delegate'))
+        expected.append((compose+'layout.LayoutCoordinatesKt','boundsInWindow(coords[,clip])'))
+        if not has_any(found,[
+            (compose+'layout.LayoutCoordinatesKt','boundsInWindow(Landroidx/compose/ui/layout/LayoutCoordinates;Z)Landroidx/compose/ui/geometry/Rect;'),
+            (compose+'layout.LayoutCoordinatesKt','boundsInWindow(Landroidx/compose/ui/layout/LayoutCoordinates;)Landroidx/compose/ui/geometry/Rect;'),
+        ]):
+            missing.append((compose+'layout.LayoutCoordinatesKt','boundsInWindow(coords[,clip])'))
         card_present = media+'viewmodel.MediaCardViewModel' in found or media+'viewmodel.MediaViewModel$cards$2$1$1' in found
         expected.append((media+'viewmodel.MediaCardViewModel','or MediaViewModel$cards$2$1$1'))
         if not card_present:

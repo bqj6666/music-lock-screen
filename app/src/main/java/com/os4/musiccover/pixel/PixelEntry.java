@@ -23,6 +23,7 @@ public final class PixelEntry extends XposedModule {
     private boolean installed, reporting, viewWatcher;
     private volatile String initStage = "not-started";
     private volatile String initError;
+    private volatile String initDetail;
     private volatile String sceneFlagState = "unknown";
     final long reportStart=android.os.SystemClock.elapsedRealtime();
     final PixelReport report=new PixelReport(reportStart);
@@ -41,6 +42,9 @@ public final class PixelEntry extends XposedModule {
                     .append(" build=").append(Build.DISPLAY);
             if (initError != null) out.append(" err=").append(initError);
             out.append('\n');
+            if (initError != null && initDetail != null) {
+                out.append(initDetail).append('\n');
+            }
         }
         try {
             if (scene!=null) out.append(scene.diagnostics()).append(colors==null?"":" "+colors.status()).append('\n');
@@ -490,17 +494,38 @@ public final class PixelEntry extends XposedModule {
                         scene.installedRoutes++;
                     } catch (Throwable t) { Log.w(TAG,"Media location unavailable",t); }
                 }
-                hook(scene.visibility).intercept(chain -> {
-                    Object result=chain.proceed();
-                    scene.visibility(chain.getThisObject(),Boolean.TRUE.equals(result));
-                    return result;
-                });
+                if (scene.visibility != null) {
+                    hook(scene.visibility).intercept(chain -> {
+                        Object result=chain.proceed();
+                        scene.visibility(chain.getThisObject(),Boolean.TRUE.equals(result));
+                        return result;
+                    });
+                } else if (scene.keyguardViewModel != null) {
+                    for (Constructor<?> c:scene.keyguardViewModel.getDeclaredConstructors()) {
+                        hook(c).intercept(chain -> {
+                            Object result=chain.proceed();
+                            scene.bindKeyguardOwner(chain.getThisObject());
+                            return result;
+                        });
+                    }
+                }
                 // The tiny visibility getter is eligible for inlining after warm-up.
                 // Only deoptimize its known lockscreen caller, never the Compose runtime.
                 try {
                     Class<?> element=loader.loadClass(HOST+".keyguard.ui.composable.elements.MediaElementProvider$MediaCarouselElement");
-                    for (java.lang.reflect.Method method:element.getDeclaredMethods())
-                        if (method.getName().equals("LockscreenElement")) deoptimize(method);
+                    for (java.lang.reflect.Method method:element.getDeclaredMethods()) {
+                        if (!method.getName().equals("LockscreenElement")) continue;
+                        if (scene.visibility != null) {
+                            deoptimize(method);
+                        } else {
+                            hook(method).intercept(chain -> {
+                                scene.refreshVisibility();
+                                Object result=chain.proceed();
+                                scene.refreshVisibility();
+                                return result;
+                            });
+                        }
+                    }
                 } catch (Throwable t) { Log.w(TAG,"Using direct media location",t); }
                 installColors(loader);
                 for (SceneRoute.Carousel route:scene.carousels) {
@@ -541,7 +566,57 @@ public final class PixelEntry extends XposedModule {
         } catch (Throwable failure) {
             initError = failure.getClass().getSimpleName()
                     + (failure.getMessage() == null ? "" : ": " + failure.getMessage());
+            if ("scene-init".equals(initStage)) {
+                initDetail = describeSceneClasses(p.getDefaultClassLoader());
+            }
             Log.e(TAG,"unsupported SystemUI at "+initStage,failure);
+        }
+    }
+
+    private static String describeSceneClasses(ClassLoader loader) {
+        StringBuilder sb = new StringBuilder();
+        try {
+            appendMembers(sb, loader, HOST + ".keyguard.ui.viewmodel.KeyguardMediaViewModel", "KMVM", null);
+            appendMembers(sb, loader, HOST + ".media.remedia.ui.viewmodel.MediaViewModel", "MVM", null);
+            appendMembers(sb, loader, HOST + ".media.remedia.ui.compose.MediaKt", "MediaKt",
+                    name -> name.equals("Media") || name.equals("CardCarousel"));
+        } catch (Throwable ignored) {}
+        return sb.length() > 700 ? sb.substring(0, 700) : sb.toString();
+    }
+
+    private static void appendMembers(StringBuilder sb, ClassLoader loader, String className,
+                                      String label, java.util.function.Predicate<String> methodFilter) {
+        if (sb.length() >= 700) return;
+        try {
+            Class<?> c = loader.loadClass(className);
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append(label).append(':');
+            if (methodFilter == null) {
+                sb.append("f[");
+                boolean first = true;
+                for (Field f : c.getDeclaredFields()) {
+                    if (!first) sb.append(',');
+                    first = false;
+                    sb.append(f.getName());
+                    if (sb.length() >= 700) return;
+                }
+                sb.append("]m[");
+            } else {
+                sb.append("m[");
+            }
+            boolean first = true;
+            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                if (methodFilter != null && !methodFilter.test(m.getName())) continue;
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(m.getName());
+                if (methodFilter != null) sb.append('/').append(m.getParameterCount());
+                if (sb.length() >= 700) return;
+            }
+            sb.append(']');
+        } catch (Throwable missing) {
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append(label).append(":missing");
         }
     }
 
