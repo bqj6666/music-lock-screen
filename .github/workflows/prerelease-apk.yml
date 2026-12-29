@@ -37,7 +37,7 @@ jobs:
           IFS=. read -r major minor patch <<< "$core"
           echo "name=$core" >> "$GITHUB_OUTPUT"
           echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
-          echo "code=$(( (major * 10000 + minor * 100 + patch) * 1000 + rc ))" >> "$GITHUB_OUTPUT"
+          echo "code=$(( (10#$major * 10000 + 10#$minor * 100 + 10#$patch) * 1000 + 10#$rc ))" >> "$GITHUB_OUTPUT"
         env:
           INPUT_TAG: ${{ inputs.tag }}
 
@@ -66,12 +66,16 @@ jobs:
 
       - name: Build
         env:
-          SIGNING_STORE_FILE: ${{ steps.signing.outputs.signed == 'true' && 'release.jks' || '' }}
           SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            export SIGNING_STORE_FILE=release.jks
+          else
+            unset SIGNING_STORE_FILE
+          fi
           ./gradlew --no-daemon assembleRelease \
             "-PmcVersionName=${{ steps.v.outputs.name }}" \
             "-PmcVersionSuffix=${{ steps.v.outputs.suffix }}" \
@@ -81,5 +85,12 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk \
              "dist/HyperMusicCover-${{ inputs.tag }}.apk"
 
+      - name: Check Xposed entry
+        run: |
+          set -euo pipefail
+          apk="dist/HyperMusicCover-${{ inputs.tag }}.apk"
+          unzip -p "$apk" META-INF/xposed/java_init.list | grep -qx 'com.os4.musiccover.pixel.PixelEntry'
+          unzip -p "$apk" META-INF/xposed/scope.list | grep -qx 'com.android.systemui'
+
       - name: Attach to the pre-release
-        run: gh release upload "${{ inputs.tag }}" dist/*.apk --clobber
+        run: gh release upload "${{ inputs.tag }}" dist/*.apk --repo "${{ github.repository }}" --clobber
