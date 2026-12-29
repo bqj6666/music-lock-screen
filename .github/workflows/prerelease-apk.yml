@@ -1,0 +1,85 @@
+name: Pre-release APK
+
+# Builds an existing vMAJOR.MINOR.PATCH-rc.N tag and attaches the APK to its GitHub pre-release.
+# release.yml and nightly.yml only run on the upstream repository; this one runs anywhere.
+# Signed with the real key when the SIGNING_* secrets exist, otherwise with the debug key.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag, e.g. v0.2.1-rc.12'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Read the version out of the tag
+        id: v
+        run: |
+          set -euo pipefail
+          name="${INPUT_TAG#v}"
+          core="${name%%-*}"
+          suffix=""
+          rc=0
+          case "$name" in
+            *-rc.*) suffix="-${name#*-}"; rc="${name##*.}" ;;
+          esac
+          IFS=. read -r major minor patch <<< "$core"
+          echo "name=$core" >> "$GITHUB_OUTPUT"
+          echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
+          echo "code=$(( (major * 10000 + minor * 100 + patch) * 1000 + rc ))" >> "$GITHUB_OUTPUT"
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Restore the signing key
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > release.jks
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        env:
+          SIGNING_STORE_FILE: ${{ steps.signing.outputs.signed == 'true' && 'release.jks' || '' }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon assembleRelease \
+            "-PmcVersionName=${{ steps.v.outputs.name }}" \
+            "-PmcVersionSuffix=${{ steps.v.outputs.suffix }}" \
+            "-PmcVersionCode=${{ steps.v.outputs.code }}" \
+            "-PpixelSourceUrl=${{ github.server_url }}/${{ github.repository }}/tree/${{ inputs.tag }}"
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk \
+             "dist/HyperMusicCover-${{ inputs.tag }}.apk"
+
+      - name: Attach to the pre-release
+        run: gh release upload "${{ inputs.tag }}" dist/*.apk --clobber
