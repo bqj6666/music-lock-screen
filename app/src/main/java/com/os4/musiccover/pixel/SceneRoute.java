@@ -52,9 +52,10 @@ final class SceneRoute {
         static List<Carousel> resolveCarousels(Class<?> owner, Class<?> vm, Class<?> behavior,
                                                Class<?> modifier, Class<?> composer) {
             List<Carousel> out = new ArrayList<>();
+            List<Carousel> syntheticFallback = new ArrayList<>();
             for (Method m : owner.getDeclaredMethods()) {
                 if (!m.getName().equals("CardCarousel") || m.getReturnType() != void.class) continue;
-                if (Modifier.isAbstract(m.getModifiers()) || m.isSynthetic() || m.isBridge()) continue;
+                if (Modifier.isAbstract(m.getModifiers()) || m.isBridge()) continue;
                 Class<?>[] types = m.getParameterTypes();
                 int end = types.length - 1;
                 while (end >= 0 && types[end] == int.class) end--;
@@ -75,10 +76,12 @@ final class SceneRoute {
                     }
                 }
                 if (valid && vmIdx >= 0 && behaviorIdx >= 0 && modIdx >= 0) {
-                    out.add(new Carousel(m, vmIdx, behaviorIdx, modIdx));
+                    Carousel match = new Carousel(m, vmIdx, behaviorIdx, modIdx);
+                    if (m.isSynthetic()) syntheticFallback.add(match);
+                    else out.add(match);
                 }
             }
-            return out;
+            return out.isEmpty() ? syntheticFallback : out;
         }
     }
 }

@@ -103,6 +103,7 @@ stock={
     media+'compose.MediaKt':[],
     media+'viewmodel.MediaViewModel':['getCards()Ljava/util/List;','getCurrentIndex()I'],
     media+'viewmodel.MediaCardViewModel':['getTitle()Ljava/lang/String;'],
+    media+'viewmodel.MediaViewModel$cards$2$1$1':[],
     ui+'media.remedia.domain.model.MediaSessionModel':[],
     ui+'common.shared.model.Icon$Loaded':['drawable Landroid/graphics/drawable/Drawable;'],
     ui+'media.remedia.data.model.MediaDataModel':['token Landroid/media/session/MediaSession$Token;'],
@@ -163,6 +164,14 @@ def check(apk,aapt2=None):
     skip_legacy_bouncer = mode is stock and has_any(found, [(ui+'shade.NotificationShadeWindowState','bouncerShowing Z')])
     expected=[]
     missing=[]
+    optional_stock={
+        ui+'scene.shared.model.Scenes',
+        'com.android.compose.animation.scene.content.state.TransitionState$Idle',
+        'androidx.compose.runtime.SnapshotMutableFloatStateImpl',
+        media+'viewmodel.MediaCardViewModel',
+        ui+'media.remedia.domain.model.MediaSessionModel',
+        ui+'media.remedia.data.model.MediaDataModel',
+    }
     for group in (common,mode):
         for name,items in group.items():
             if group is view and name in (ui+'statusbar.notification.SourceType$Companion$from$1',
@@ -171,14 +180,10 @@ def check(apk,aapt2=None):
                 continue
             if skip_legacy_bouncer and name in ('com.android.keyguard.KeyguardUpdateMonitor',):
                 continue
+            if group is stock and name in optional_stock:
+                continue
             for item in items:
                 if skip_legacy_bouncer and name==controller and item.startswith('mKeyguardUpdateMonitor '):
-                    continue
-                if name==ui+'scene.shared.model.Scenes' and item=='Lockscreen Lcom/android/compose/animation/scene/SceneKey;':
-                    continue
-                if name=='com.android.compose.animation.scene.content.state.TransitionState$Idle':
-                    continue
-                if name=='androidx.compose.runtime.SnapshotMutableFloatStateImpl':
                     continue
                 expected.append((name,item))
                 if item not in found.get(name,set()):
@@ -204,6 +209,10 @@ def check(apk,aapt2=None):
         expected.append((ui+'statusbar.notification.row.NotificationBackgroundView','getActualHeight()I'))
         if not has_any(found,bg_opts): missing.append((ui+'statusbar.notification.row.NotificationBackgroundView','getActualHeight()I'))
     if mode is stock:
+        card_present = media+'viewmodel.MediaCardViewModel' in found or media+'viewmodel.MediaViewModel$cards$2$1$1' in found
+        expected.append((media+'viewmodel.MediaCardViewModel','or MediaViewModel$cards$2$1$1'))
+        if not card_present:
+            missing.append((media+'viewmodel.MediaCardViewModel','or MediaViewModel$cards$2$1$1'))
         for getter in ('getFloatValue()F','setFloatValue(F)V'):
             expected.append(('androidx.compose.runtime.ParcelableSnapshotMutableFloatState',getter))
             if not has_any(found,[

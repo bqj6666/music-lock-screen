@@ -20,7 +20,10 @@ import io.github.libxposed.api.XposedModule;
 public final class PixelEntry extends XposedModule {
     static final String TAG = "HMC-Pixel";
     static final String HOST = "com.android.systemui";
-    private boolean installed, reporting;
+    private boolean installed, reporting, viewWatcher;
+    private volatile String initStage = "not-started";
+    private volatile String initError;
+    private volatile String sceneFlagState = "unknown";
     final long reportStart=android.os.SystemClock.elapsedRealtime();
     final PixelReport report=new PixelReport(reportStart);
     RelockProbe probe;
@@ -28,9 +31,17 @@ public final class PixelEntry extends XposedModule {
     void mark(String label) { trace.add(android.os.SystemClock.elapsedRealtime(),label,-1); }
 
     private String diagnosticText(boolean english) {
-        String header="Music Lock Screen "+BuildConfig.VERSION_NAME+" / "+(scene!=null?"Scene":"View")
-                +" / API "+Build.VERSION.SDK_INT+" / "+Build.MODEL+"\n";
+        String mode = initError != null ? "Error" : scene != null ? "Scene" : "View";
+        String header="Music Lock Screen "+BuildConfig.VERSION_NAME+" / "+mode
+                +" / API "+Build.VERSION.SDK_INT+" ("+Build.VERSION.RELEASE+") / "+Build.MODEL+"\n";
         StringBuilder out=new StringBuilder(header);
+        if (initError != null || host == null) {
+            out.append("init=").append(initStage)
+                    .append(" sceneFlag=").append(sceneFlagState)
+                    .append(" build=").append(Build.DISPLAY);
+            if (initError != null) out.append(" err=").append(initError);
+            out.append('\n');
+        }
         try {
             if (scene!=null) out.append(scene.diagnostics()).append(colors==null?"":" "+colors.status()).append('\n');
             if (host!=null) {
@@ -46,6 +57,19 @@ public final class PixelEntry extends XposedModule {
             if (host!=null) out.append(LockTrace.section("lyrics",host.resolver.history(),40000,false));
         } catch (Throwable ignored) { out.append("\npartial report"); }
         return out.toString();
+    }
+
+    private void registerEarlyReport() {
+        try {
+            hook(Application.class.getDeclaredMethod("onCreate")).intercept(chain -> {
+                Object result = chain.proceed();
+                if (!reporting && chain.getThisObject() instanceof Application app
+                        && HOST.equals(app.getPackageName())) {
+                    registerReport(app);
+                }
+                return result;
+            });
+        } catch (Throwable t) { Log.w(TAG, "Early diagnostics unavailable", t); }
     }
 
     private void watchView(Context context) {
@@ -95,7 +119,6 @@ public final class PixelEntry extends XposedModule {
             },new IntentFilter(action),BuildConfig.APPLICATION_ID+".permission.READ_PIXEL_REPORT",
                     null,Context.RECEIVER_EXPORTED);
             reporting=true;
-            if (scene==null) watchView(context);
         } catch (Throwable t) { Log.w(TAG,"Diagnostic receiver unavailable",t); }
     }
     private volatile Object keyguard, status;
@@ -342,33 +365,45 @@ public final class PixelEntry extends XposedModule {
     }
 
     @Override public void onPackageLoaded(PackageLoadedParam p) {
-        PixelPlatform platform=PixelPlatform.forSdk(Build.VERSION.SDK_INT);
-        if (installed || platform==PixelPlatform.UNSUPPORTED || !HOST.equals(p.getPackageName())
+        if (installed || !HOST.equals(p.getPackageName())
                 || !HOST.equals(Application.getProcessName())) return;
         installed = true;
+        com.os4.musiccover.Xp.attach(this);
+        registerEarlyReport();
+        PixelPlatform platform=PixelPlatform.forSdk(Build.VERSION.SDK_INT);
+        if (platform==PixelPlatform.UNSUPPORTED) {
+            initStage = "sdk";
+            initError = "unsupported SDK " + Build.VERSION.SDK_INT;
+            return;
+        }
         try {
-            com.os4.musiccover.Xp.attach(this);
+            initStage = "controllers";
             ClassLoader loader = p.getDefaultClassLoader();
             Class<?> k = loader.loadClass(HOST+".statusbar.policy.KeyguardStateControllerImpl");
             Class<?> s = loader.loadClass(HOST+".statusbar.StatusBarStateControllerImpl");
             Boolean sceneFlag = PixelPlatform.sceneEnabled(loader);
+            sceneFlagState = String.valueOf(sceneFlag);
             Class<?> root;
             if (PixelPlatform.shouldTryScene(platform, sceneFlag)) {
+                initStage = "scene-init";
                 try {
                     root=loader.loadClass(HOST+".scene.ui.view.SceneWindowRootView");
                     loader.loadClass(HOST+".media.remedia.ui.compose.MediaKt");
                     scene=new SceneMedia(loader);
                 } catch (ClassNotFoundException legacy) {
                     if (Boolean.TRUE.equals(sceneFlag)) throw legacy;
+                    initStage = "view-fallback";
                     root=platform.viewRoot(loader);
                 }
             } else {
+                initStage = "view-init";
                 root=platform.viewRoot(loader);
                 if (platform==PixelPlatform.VIEW_ONLY) {
                     root.getDeclaredMethod("dispatchTouchEvent",android.view.MotionEvent.class);
                 }
             }
             // Verify keyguard and PIN state before hooking even optional components.
+            initStage = "fields";
             showing = field(k,"mShowing");
             occluded = field(k,"mOccluded");
             going = field(k,"mKeyguardGoingAway");
@@ -390,12 +425,14 @@ public final class PixelEntry extends XposedModule {
                     return result;
                 });
             } catch(Throwable absent) { Log.w(TAG,"Using native media parent to check QS",absent); }
+            initStage = "bouncer";
             if (scene!=null) {
                 pin = BouncerState.resolveOptional(k);
                 if (pin==null && windowBouncer==null) throw new NoSuchFieldException("bouncerShowing");
             } else {
                 pin = BouncerState.resolve(k);
             }
+            initStage = "hooks";
             try {
                 Class<?> qs=loader.loadClass(HOST+".shade.QuickSettingsControllerImpl");
                 qsHeight=field(qs,"mExpansionHeight");
@@ -498,9 +535,14 @@ public final class PixelEntry extends XposedModule {
                     return chain.proceed();
                 });
             } catch(Throwable t) { Log.w(TAG,"Page tap unavailable",t); }
+            initStage = "ready";
             com.os4.musiccover.Xp.log("[HMC-Pixel] "+(scene==null ? "View" : "Scene")
                     +" hooks API "+Build.VERSION.SDK_INT);
-        } catch (Throwable failure) { Log.e(TAG,"unsupported SystemUI",failure); }
+        } catch (Throwable failure) {
+            initError = failure.getClass().getSimpleName()
+                    + (failure.getMessage() == null ? "" : ": " + failure.getMessage());
+            Log.e(TAG,"unsupported SystemUI at "+initStage,failure);
+        }
     }
 
     private void onMediaNotification(StatusBarNotification sbn) {
@@ -517,6 +559,15 @@ public final class PixelEntry extends XposedModule {
         try {
             ViewGroup v=(ViewGroup)instance;
             Gen.postOn(v,() -> attach(v));
+            if (!v.isAttachedToWindow()) {
+                Gen.weakAttachState(v, new android.view.View.OnAttachStateChangeListener() {
+                    @Override public void onViewAttachedToWindow(android.view.View view) {
+                        Gen.unattachState(view, this);
+                        Gen.postOn(view, () -> attach(v));
+                    }
+                    @Override public void onViewDetachedFromWindow(android.view.View view) {}
+                });
+            }
         } catch (Throwable failure) { Log.e(TAG,"attach scheduling",failure); }
     }
 
@@ -525,6 +576,10 @@ public final class PixelEntry extends XposedModule {
             if (!root.isAttachedToWindow() || host != null && host.root == root && !host.closed) return;
             if (host != null) host.close();
             registerReport(root.getContext());
+            if (scene == null && !viewWatcher) {
+                viewWatcher = true;
+                watchView(root.getContext());
+            }
             host = new PixelHost(this, root, getRemotePreferences("pixel_lock"));
             mark("host-start");
             host.start();

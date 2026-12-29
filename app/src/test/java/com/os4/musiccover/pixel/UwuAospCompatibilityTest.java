@@ -157,12 +157,93 @@ public class UwuAospCompatibilityTest {
         assertEquals("com.example.getter", access.readPackage(noPkg, renamedSession));
     }
 
-    @Test public void cardAccessAcceptsTokenGetterAndRejectsMissingToken() throws Exception {
+    @Test public void cardAccessAcceptsTokenGetterAndHandlesMissingTokenSafely() throws Exception {
         SceneMedia.CardAccess getterAccess = new SceneMedia.CardAccess(
                 CardModel.class, SessionModel.class, GetterOnlyDataModel.class, null);
         assertNull(getterAccess.readToken(new GetterOnlyDataModel()));
-        assertThrows(NoSuchFieldException.class, () -> new SceneMedia.CardAccess(
-                CardModel.class, SessionModel.class, BadDataModel.class, null));
+        SceneMedia.CardAccess badAccess = new SceneMedia.CardAccess(
+                CardModel.class, SessionModel.class, BadDataModel.class, null);
+        assertNull(badAccess.readToken(new BadDataModel()));
+    }
+
+    // --- R8 vertical class merging fixtures (no Remedia interfaces at runtime) ---
+    static class R8DataModel {
+        MediaSession.Token token;
+        String packageName;
+        R8DataModel(String pkg) { this.packageName = pkg; }
+    }
+    static class R8StandardSession {
+        R8DataModel $dataModel;
+        R8StandardSession(R8DataModel d) { this.$dataModel = d; }
+    }
+    static class R8StandardCard {
+        String title = "R8 Standard";
+        boolean $isCurrentSession = true;
+        R8StandardSession $session;
+        R8StandardCard(R8StandardSession s) { this.$session = s; }
+    }
+    static class R8RenamedData {
+        MediaSession.Token a;
+        String packageName;
+        R8RenamedData(String pkg) { this.packageName = pkg; }
+    }
+    static class R8RenamedSession {
+        Object wrapped;
+        R8RenamedSession(Object wrapped) { this.wrapped = wrapped; }
+        public String getPackageName() { return "com.example.renamed.getter"; }
+    }
+    static class R8RenamedCard {
+        private final String label = "R8 Renamed";
+        Object backing;
+        R8RenamedCard(Object backing) { this.backing = backing; }
+        public String getTitle() { return label; }
+    }
+    static class R8InlinedSession {
+        MediaSession.Token tok;
+        String packageName;
+        R8InlinedSession(String pkg) { this.packageName = pkg; }
+    }
+    static class R8InlinedCard {
+        String title = "R8 Inlined";
+        Object s;
+        R8InlinedCard(Object s) { this.s = s; }
+    }
+
+    @Test public void cardAccessWorksWhenR8DeletesAllRemediaInterfaces() throws Exception {
+        SceneMedia.CardAccess merged = new SceneMedia.CardAccess(null, null, null, null);
+
+        // (a) Standard $cards$2$1$1 layout without interfaces
+        R8DataModel stdData = new R8DataModel("com.example.std");
+        R8StandardSession stdSession = new R8StandardSession(stdData);
+        R8StandardCard stdCard = new R8StandardCard(stdSession);
+        assertTrue(merged.hasSession(stdCard));
+        assertTrue(merged.isMarked(stdCard));
+        assertEquals("R8 Standard", merged.readTitle(stdCard));
+        assertSame(stdSession, merged.readSession(stdCard));
+        assertSame(stdData, merged.readDataModel(stdSession));
+        assertEquals("com.example.std", merged.readPackage(stdData, stdSession));
+        assertNull(merged.readToken(stdData));
+
+        // (b) Renamed $session and $dataModel resolved by MediaSession.Token heuristic
+        R8RenamedData renData = new R8RenamedData("");
+        R8RenamedSession renSession = new R8RenamedSession(renData);
+        R8RenamedCard renCard = new R8RenamedCard(renSession);
+        assertTrue(merged.hasSession(renCard));
+        assertEquals("R8 Renamed", merged.readTitle(renCard));
+        assertSame(renSession, merged.readSession(renCard));
+        assertSame(renData, merged.readDataModel(renSession));
+        assertEquals("com.example.renamed.getter", merged.readPackage(renData, renSession));
+        assertNull(merged.readToken(renData));
+
+        // (c) R8-inlined session holding token and packageName directly without $dataModel wrapper
+        R8InlinedSession inlinedSession = new R8InlinedSession("com.example.inlined");
+        R8InlinedCard inlinedCard = new R8InlinedCard(inlinedSession);
+        assertTrue(merged.hasSession(inlinedCard));
+        assertEquals("R8 Inlined", merged.readTitle(inlinedCard));
+        assertSame(inlinedSession, merged.readSession(inlinedCard));
+        assertSame(inlinedSession, merged.readDataModel(inlinedSession));
+        assertEquals("com.example.inlined", merged.readPackage(inlinedSession, inlinedSession));
+        assertNull(merged.readToken(inlinedSession));
     }
 
     // --- PixelReflect fixtures ---

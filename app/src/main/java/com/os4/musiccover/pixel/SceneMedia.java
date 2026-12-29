@@ -37,41 +37,107 @@ final class SceneMedia {
     MediaSession.Token selected;
     Bitmap art;
 
-    /** Resolves fields/getters against public Remedia interfaces instead of $cards$2$1$1. */
+    private static Class<?> optionalClass(ClassLoader loader, String name) {
+        try { return loader.loadClass(name); }
+        catch (ClassNotFoundException ignored) { return null; }
+    }
+
+    /** Resolves fields/getters lazily so R8 vertical class merging cannot abort Scene init. */
     static final class CardAccess {
         private final Class<?> sessionModel, dataModel, loadedIcon;
         private final Method cardTitleGetter, cardBackgroundGetter, sessionPackageGetter;
-        private final Field tokenField, packageField, backgroundField, drawableField;
-        private final Method tokenGetter, drawableGetter;
         private final java.util.WeakHashMap<Class<?>, PageFields> pageCache=new java.util.WeakHashMap<>();
         private final java.util.WeakHashMap<Class<?>, Field> dataFieldCache=new java.util.WeakHashMap<>();
+        private final java.util.WeakHashMap<Class<?>, SourceFields> sourceCache=new java.util.WeakHashMap<>();
 
         private static final class PageFields {
             final Field titleField, markedField, sessionField;
+            final Method titleGetter, backgroundGetter;
             final boolean sessionResolved;
-            PageFields(Field titleField, Field markedField, Field sessionField, boolean sessionResolved) {
+            PageFields(Field titleField, Method titleGetter, Method backgroundGetter,
+                       Field markedField, Field sessionField, boolean sessionResolved) {
                 this.titleField=titleField;
+                this.titleGetter=titleGetter;
+                this.backgroundGetter=backgroundGetter;
                 this.markedField=markedField;
                 this.sessionField=sessionField;
                 this.sessionResolved=sessionResolved;
             }
         }
 
-        CardAccess(Class<?> cardModel, Class<?> sessionModel, Class<?> dataModel, Class<?> loadedIcon)
-                throws NoSuchFieldException {
+        private static final class SourceFields {
+            final Field tokenField, packageField, backgroundField;
+            final Method tokenGetter, packageGetter, backgroundGetter;
+            SourceFields(Class<?> cls) {
+                Field tf=PixelReflect.optionalField(cls,"token");
+                if (tf==null) tf=findUniqueFieldByType(cls,MediaSession.Token.class);
+                this.tokenField=tf;
+                this.tokenGetter=PixelReflect.optionalMethod(cls,"getToken");
+                Field pf=PixelReflect.optionalField(cls,"packageName");
+                this.packageField=pf!=null && String.class.isAssignableFrom(pf.getType()) ? pf : null;
+                Method pg=PixelReflect.optionalMethod(cls,"getPackageName");
+                this.packageGetter=pg!=null && String.class.isAssignableFrom(pg.getReturnType()) ? pg : null;
+                this.backgroundField=PixelReflect.optionalField(cls,"background");
+                this.backgroundGetter=PixelReflect.optionalMethod(cls,"getBackground");
+            }
+        }
+
+        CardAccess(Class<?> cardModel, Class<?> sessionModel, Class<?> dataModel, Class<?> loadedIcon) {
             this.sessionModel=sessionModel;
             this.dataModel=dataModel;
             this.loadedIcon=loadedIcon;
-            this.cardTitleGetter=PixelReflect.optionalMethod(cardModel,"getTitle");
-            this.cardBackgroundGetter=PixelReflect.optionalMethod(cardModel,"getBackground");
-            this.sessionPackageGetter=PixelReflect.optionalMethod(sessionModel,"getPackageName");
-            this.tokenField=PixelReflect.optionalField(dataModel,"token");
-            this.tokenGetter=PixelReflect.optionalMethod(dataModel,"getToken");
-            if (tokenField==null && tokenGetter==null) throw new NoSuchFieldException("token");
-            this.packageField=PixelReflect.optionalField(dataModel,"packageName");
-            this.backgroundField=PixelReflect.optionalField(dataModel,"background");
-            this.drawableField=loadedIcon==null ? null : PixelReflect.optionalField(loadedIcon,"drawable");
-            this.drawableGetter=loadedIcon==null ? null : PixelReflect.optionalMethod(loadedIcon,"getDrawable");
+            this.cardTitleGetter=cardModel==null ? null : PixelReflect.optionalMethod(cardModel,"getTitle");
+            this.cardBackgroundGetter=cardModel==null ? null : PixelReflect.optionalMethod(cardModel,"getBackground");
+            this.sessionPackageGetter=sessionModel==null ? null : PixelReflect.optionalMethod(sessionModel,"getPackageName");
+        }
+
+        private static boolean skippableType(Class<?> type) {
+            return type==null || type.isPrimitive() || type.isArray() || type.isEnum()
+                    || type==Object.class || type==String.class || type==Class.class
+                    || type==Boolean.class || type==Character.class
+                    || Number.class.isAssignableFrom(type);
+        }
+
+        private boolean looksLikeDataModel(Class<?> type) {
+            if (skippableType(type)) return false;
+            if (dataModel!=null && dataModel.isAssignableFrom(type)) return true;
+            Field tf=PixelReflect.optionalField(type,"token");
+            if (tf!=null && (MediaSession.Token.class.isAssignableFrom(tf.getType()) || tf.getType()==Object.class)) {
+                return true;
+            }
+            Method tg=PixelReflect.optionalMethod(type,"getToken");
+            if (tg!=null && MediaSession.Token.class.isAssignableFrom(tg.getReturnType())) return true;
+            return findUniqueFieldByType(type,MediaSession.Token.class)!=null;
+        }
+
+        private boolean looksLikeSession(Object owner, Class<?> type, Object value) {
+            Class<?> cls=value!=null ? value.getClass() : type;
+            if (skippableType(cls)) return false;
+            if (sessionModel!=null && sessionModel.isAssignableFrom(cls)) return true;
+            if (PixelReflect.optionalField(cls,"$dataModel")!=null) return true;
+            if (dataModel!=null && (findUniqueFieldByType(cls,dataModel)!=null
+                    || (value!=null && findUniqueFieldByValue(value,dataModel)!=null))) {
+                return true;
+            }
+            if (looksLikeDataModel(cls)) return true;
+            for (Class<?> c=cls; c!=null && c!=Object.class; c=c.getSuperclass()) {
+                for (Field f:c.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    if (f.getName().equals("this$0")) continue;
+                    if (f.getType().isPrimitive() || f.getType().isArray()) continue;
+                    if (value!=null) {
+                        try {
+                            f.setAccessible(true);
+                            Object inner=f.get(value);
+                            if (inner==value || inner==owner) continue;
+                            if (looksLikeDataModel(inner!=null ? inner.getClass() : f.getType())) return true;
+                        } catch (IllegalAccessException ignored) {}
+                    } else if (looksLikeDataModel(f.getType())) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private static Field findUniqueFieldByType(Class<?> owner, Class<?> expected) {
@@ -109,32 +175,97 @@ final class SceneMedia {
             return match;
         }
 
+        private Field findSessionFieldHeuristically(Object page) {
+            Field match=null;
+            for (Class<?> c=page.getClass(); c!=null && c!=Object.class; c=c.getSuperclass()) {
+                for (Field f:c.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    if (f.getName().equals("this$0")) continue;
+                    if (f.getType().isPrimitive() || f.getType().isArray()) continue;
+                    if (f.getType()==String.class || f.getType()==Class.class
+                            || f.getType()==Boolean.class || f.getType()==Character.class
+                            || Number.class.isAssignableFrom(f.getType()) || f.getType().isEnum()) continue;
+                    try {
+                        f.setAccessible(true);
+                        Object value=f.get(page);
+                        if (value==page) continue;
+                        if (looksLikeSession(page,f.getType(),value)) {
+                            if (match!=null) return null;
+                            match=f;
+                        }
+                    } catch (IllegalAccessException ignored) {}
+                }
+            }
+            return match;
+        }
+
+        private Field findDataFieldHeuristically(Object session) {
+            Field match=null;
+            for (Class<?> c=session.getClass(); c!=null && c!=Object.class; c=c.getSuperclass()) {
+                for (Field f:c.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    if (f.getName().equals("this$0")) continue;
+                    if (f.getType().isPrimitive() || f.getType().isArray()) continue;
+                    if (f.getType()==String.class || f.getType()==Class.class
+                            || f.getType()==Boolean.class || f.getType()==Character.class
+                            || Number.class.isAssignableFrom(f.getType()) || f.getType().isEnum()) continue;
+                    try {
+                        f.setAccessible(true);
+                        Object value=f.get(session);
+                        if (value==session) continue;
+                        Class<?> target=value!=null ? value.getClass() : f.getType();
+                        if (looksLikeDataModel(target)) {
+                            if (match!=null) return null;
+                            match=f;
+                        }
+                    } catch (IllegalAccessException ignored) {}
+                }
+            }
+            return match;
+        }
+
+        private synchronized SourceFields sourceFields(Class<?> cls) {
+            SourceFields cached=sourceCache.get(cls);
+            if (cached!=null) return cached;
+            SourceFields created=new SourceFields(cls);
+            sourceCache.put(cls,created);
+            return created;
+        }
+
         private synchronized PageFields pageFields(Object page) {
             Class<?> cls=page.getClass();
             PageFields cached=pageCache.get(cls);
             if (cached!=null && cached.sessionResolved) return cached;
             Field titleField=cached!=null ? cached.titleField : PixelReflect.optionalField(cls,"title");
             if (titleField!=null && !String.class.isAssignableFrom(titleField.getType())) titleField=null;
+            Method titleGetter=cached!=null ? cached.titleGetter : PixelReflect.optionalMethod(cls,"getTitle");
+            if (titleGetter!=null && !String.class.isAssignableFrom(titleGetter.getReturnType())) titleGetter=null;
+            Method backgroundGetter=cached!=null ? cached.backgroundGetter : PixelReflect.optionalMethod(cls,"getBackground");
             Field markedField=cached!=null ? cached.markedField : PixelReflect.optionalField(cls,"$isCurrentSession");
+            if (markedField==null && cached==null) markedField=PixelReflect.optionalField(cls,"isCurrentSession");
             if (markedField!=null && markedField.getType()!=boolean.class) markedField=null;
             Field sessionField=PixelReflect.optionalField(cls,"$session");
-            if (sessionField==null) sessionField=findUniqueFieldByType(cls,sessionModel);
-            if (sessionField==null) sessionField=findUniqueFieldByValue(page,sessionModel);
+            if (sessionField==null && sessionModel!=null) {
+                sessionField=findUniqueFieldByType(cls,sessionModel);
+                if (sessionField==null) sessionField=findUniqueFieldByValue(page,sessionModel);
+            }
+            if (sessionField==null) sessionField=findSessionFieldHeuristically(page);
             boolean resolved=sessionField!=null;
-            PageFields result=new PageFields(titleField,markedField,sessionField,resolved);
+            PageFields result=new PageFields(titleField,titleGetter,backgroundGetter,markedField,sessionField,resolved);
             pageCache.put(cls,result);
             return result;
         }
 
         private synchronized Field dataField(Object session) {
             Class<?> cls=session.getClass();
-            if (dataFieldCache.containsKey(cls)) {
-                Field cached=dataFieldCache.get(cls);
-                if (cached!=null) return cached;
-            }
+            Field cached=dataFieldCache.get(cls);
+            if (cached!=null) return cached;
             Field f=PixelReflect.optionalField(cls,"$dataModel");
-            if (f==null) f=findUniqueFieldByType(cls,dataModel);
-            if (f==null) f=findUniqueFieldByValue(session,dataModel);
+            if (f==null && dataModel!=null) {
+                f=findUniqueFieldByType(cls,dataModel);
+                if (f==null) f=findUniqueFieldByValue(session,dataModel);
+            }
+            if (f==null) f=findDataFieldHeuristically(session);
             if (f!=null) dataFieldCache.put(cls,f);
             return f;
         }
@@ -146,12 +277,13 @@ final class SceneMedia {
         }
 
         boolean hasSession(Object page) {
-            return page!=null && pageFields(page).sessionField!=null;
+            return page!=null && (pageFields(page).sessionField!=null || looksLikeDataModel(page.getClass()));
         }
 
         String readTitle(Object page) throws ReflectiveOperationException {
-            Field f=pageFields(page).titleField;
-            if (f!=null && f.get(page) instanceof String s) return s;
+            PageFields pf=pageFields(page);
+            if (pf.titleField!=null && pf.titleField.get(page) instanceof String s) return s;
+            if (pf.titleGetter!=null && pf.titleGetter.invoke(page) instanceof String s) return s;
             if (cardTitleGetter!=null && cardTitleGetter.getDeclaringClass().isInstance(page)) {
                 Object val=cardTitleGetter.invoke(page);
                 if (val instanceof String s) return s;
@@ -161,53 +293,81 @@ final class SceneMedia {
 
         Object readSession(Object page) throws IllegalAccessException {
             Field f=pageFields(page).sessionField;
-            return f==null ? null : f.get(page);
+            if (f!=null) return f.get(page);
+            return looksLikeDataModel(page.getClass()) ? page : null;
         }
 
         Object readDataModel(Object session) throws IllegalAccessException {
             if (session==null) return null;
             Field f=dataField(session);
-            return f==null ? null : f.get(session);
+            if (f!=null) return f.get(session);
+            return looksLikeDataModel(session.getClass()) ? session : null;
         }
 
         MediaSession.Token readToken(Object source) throws ReflectiveOperationException {
             if (source==null) return null;
-            Object val=tokenField!=null ? tokenField.get(source) : tokenGetter.invoke(source);
-            return val instanceof MediaSession.Token t ? t : null;
+            SourceFields sf=sourceFields(source.getClass());
+            if (sf.tokenField!=null && sf.tokenField.get(source) instanceof MediaSession.Token t) return t;
+            if (sf.tokenGetter!=null && sf.tokenGetter.invoke(source) instanceof MediaSession.Token t) return t;
+            return null;
         }
 
         String readPackage(Object source, Object session) throws ReflectiveOperationException {
-            if (source!=null && packageField!=null) {
-                Object val=packageField.get(source);
-                if (val instanceof String s && !s.isEmpty()) return s;
+            if (source!=null) {
+                SourceFields sf=sourceFields(source.getClass());
+                if (sf.packageField!=null && sf.packageField.get(source) instanceof String s && !s.isEmpty()) return s;
+                if (sf.packageGetter!=null && sf.packageGetter.invoke(source) instanceof String s && !s.isEmpty()) return s;
             }
-            if (session!=null && sessionPackageGetter!=null
-                    && sessionPackageGetter.getDeclaringClass().isInstance(session)) {
-                Object val=sessionPackageGetter.invoke(session);
-                if (val instanceof String s) return s;
+            if (session!=null) {
+                if (sessionPackageGetter!=null && sessionPackageGetter.getDeclaringClass().isInstance(session)) {
+                    Object val=sessionPackageGetter.invoke(session);
+                    if (val instanceof String s && !s.isEmpty()) return s;
+                } else {
+                    Method mg=PixelReflect.optionalMethod(session.getClass(),"getPackageName");
+                    if (mg!=null && String.class.isAssignableFrom(mg.getReturnType())) {
+                        Object val=mg.invoke(session);
+                        if (val instanceof String s && !s.isEmpty()) return s;
+                    }
+                }
             }
             return "";
         }
 
         Bitmap readArtwork(Object source, Object page) {
             Bitmap b=null;
-            if (source!=null && backgroundField!=null) {
-                try { b=artworkIcon(backgroundField.get(source)); }
-                catch (IllegalAccessException ignored) {}
+            if (source!=null) {
+                SourceFields sf=sourceFields(source.getClass());
+                if (sf.backgroundField!=null) {
+                    try { b=artworkIcon(sf.backgroundField.get(source)); }
+                    catch (IllegalAccessException ignored) {}
+                }
+                if (b==null && sf.backgroundGetter!=null) {
+                    try { b=artworkIcon(sf.backgroundGetter.invoke(source)); }
+                    catch (ReflectiveOperationException ignored) {}
+                }
             }
-            if (b==null && page!=null && cardBackgroundGetter!=null
-                    && cardBackgroundGetter.getDeclaringClass().isInstance(page)) {
-                try { b=artworkIcon(cardBackgroundGetter.invoke(page)); }
-                catch (ReflectiveOperationException ignored) {}
+            if (b==null && page!=null) {
+                PageFields pf=pageFields(page);
+                if (pf.backgroundGetter!=null) {
+                    try { b=artworkIcon(pf.backgroundGetter.invoke(page)); }
+                    catch (ReflectiveOperationException ignored) {}
+                }
+                if (b==null && cardBackgroundGetter!=null && cardBackgroundGetter.getDeclaringClass().isInstance(page)) {
+                    try { b=artworkIcon(cardBackgroundGetter.invoke(page)); }
+                    catch (ReflectiveOperationException ignored) {}
+                }
             }
             return b;
         }
 
         private Bitmap artworkIcon(Object icon) {
-            if (icon==null || loadedIcon==null || !loadedIcon.isInstance(icon)) return null;
+            if (icon==null) return null;
+            if (loadedIcon!=null && !loadedIcon.isInstance(icon)) return null;
             try {
-                Object d=drawableField!=null ? drawableField.get(icon)
-                        : drawableGetter!=null ? drawableGetter.invoke(icon) : null;
+                Class<?> cls=icon.getClass();
+                Field df=PixelReflect.optionalField(cls,"drawable");
+                Method dg=df==null ? PixelReflect.optionalMethod(cls,"getDrawable") : null;
+                Object d=df!=null ? df.get(icon) : dg!=null ? dg.invoke(icon) : null;
                 if (d instanceof BitmapDrawable bd) {
                     Bitmap b=bd.getBitmap();
                     if (b!=null && !b.isRecycled() && b.getWidth()<=4096 && b.getHeight()<=4096) return b;
@@ -224,13 +384,10 @@ final class SceneMedia {
         Class<?> vm=loader.loadClass(UI+"viewmodel.MediaViewModel");
         cards=PixelReflect.method(vm,"getCards");
         index=PixelReflect.method(vm,"getCurrentIndex");
-        Class<?> cardModel=loader.loadClass(UI+"viewmodel.MediaCardViewModel");
-        Class<?> sessionModel=loader.loadClass("com.android.systemui.media.remedia.domain.model.MediaSessionModel");
-        Class<?> dataModel=loader.loadClass("com.android.systemui.media.remedia.data.model.MediaDataModel");
-        Class<?> loadedIcon=null;
-        try {
-            loadedIcon=loader.loadClass("com.android.systemui.common.shared.model.Icon$Loaded");
-        } catch (ClassNotFoundException ignored) {}
+        Class<?> cardModel=optionalClass(loader,UI+"viewmodel.MediaCardViewModel");
+        Class<?> sessionModel=optionalClass(loader,"com.android.systemui.media.remedia.domain.model.MediaSessionModel");
+        Class<?> dataModel=optionalClass(loader,"com.android.systemui.media.remedia.data.model.MediaDataModel");
+        Class<?> loadedIcon=optionalClass(loader,"com.android.systemui.common.shared.model.Icon$Loaded");
         cardAccess=new CardAccess(cardModel,sessionModel,dataModel,loadedIcon);
 
         Class<?> modifier=loader.loadClass("androidx.compose.ui.Modifier");
