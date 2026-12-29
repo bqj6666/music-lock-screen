@@ -1,0 +1,320 @@
+package com.os4.musiccover.pixel;
+
+import android.media.session.MediaSession;
+import org.junit.Test;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.util.Arrays;
+import java.util.List;
+import static org.junit.Assert.*;
+
+public class UwuAospCompatibilityTest {
+    static class Vm {}
+    static class Style {}
+    static class Behavior {}
+    static class Mod {}
+    static class Scope {}
+    static class Shape {}
+    static class Composer {}
+    static class Fn0 {}
+    static class Fn1 {}
+    static class ContentScope {}
+
+    static class MediaKtUwu170 {
+        // R8 9-param signature (uwu-17.0)
+        static void CardCarousel(Vm vm, Style s, Behavior b, Fn0 d, Mod m, Fn0 sq, Fn0 ex, Composer c, int ch) {}
+        // Non-R8 10-param signature (uwu-17.0 with $default)
+        static void CardCarousel(Vm vm, Style s, Behavior b, Fn0 d, Mod m, Fn0 sq, Fn0 ex, Composer c, int ch, int def) {}
+    }
+
+    static class MediaKtUwu172 {
+        // R8 12-param signature (uwu-17.2 / Pixel 17)
+        static void CardCarousel(Vm vm, Style s, Behavior b, Fn0 d, Mod m, Fn0 sq, Fn0 ex, Fn0 ce, ContentScope cs, Shape sh, Composer c, int ch) {}
+        // Non-R8 13-param signature with $default and reordered parameters
+        static void CardCarousel(Mod m, Behavior b, Vm vm, Style s, Fn0 d, Fn0 sq, Fn0 ex, Fn0 ce, ContentScope cs, Shape sh, Composer c, int ch1, int ch2, int def) {}
+    }
+
+    static class MediaKtInvalid {
+        static int CardCarousel(Vm vm, Behavior b, Mod m, Composer c, int ch) { return 0; }
+        static void CardCarousel(Vm vm, Behavior b, Mod m, Composer c) {}
+        static void CardCarousel(Vm vm, Behavior b, Mod m, Mod m2, Composer c, int ch) {}
+        static void CardCarousel(Vm vm, Mod m, Composer c, int ch) {}
+    }
+
+    @Test public void carouselMatcherSupportsUwu170And172AndReorderedArities() {
+        List<SceneRoute.Carousel> r170 = SceneRoute.Carousel.resolveCarousels(
+                MediaKtUwu170.class, Vm.class, Behavior.class, Mod.class, Composer.class);
+        assertEquals(2, r170.size());
+        for (SceneRoute.Carousel route : r170) {
+            assertEquals(0, route.vmIndex);
+            assertEquals(2, route.behaviorIndex);
+            assertEquals(4, route.modifierIndex);
+        }
+
+        List<SceneRoute.Carousel> r172 = SceneRoute.Carousel.resolveCarousels(
+                MediaKtUwu172.class, Vm.class, Behavior.class, Mod.class, Composer.class);
+        assertEquals(2, r172.size());
+        boolean sawReordered = false;
+        for (SceneRoute.Carousel route : r172) {
+            if (route.method.getParameterCount() == 14) {
+                sawReordered = true;
+                assertEquals(2, route.vmIndex);
+                assertEquals(1, route.behaviorIndex);
+                assertEquals(0, route.modifierIndex);
+            } else {
+                assertEquals(12, route.method.getParameterCount());
+                assertEquals(0, route.vmIndex);
+                assertEquals(2, route.behaviorIndex);
+                assertEquals(4, route.modifierIndex);
+            }
+        }
+        assertTrue(sawReordered);
+
+        assertTrue(SceneRoute.Carousel.resolveCarousels(
+                MediaKtInvalid.class, Vm.class, Behavior.class, Mod.class, Composer.class).isEmpty());
+    }
+
+    // --- CardAccess fixtures ---
+    interface CardModel {
+        String getTitle();
+        Object getBackground();
+    }
+    interface SessionModel {
+        String getPackageName();
+    }
+    static class DataModel {
+        MediaSession.Token token;
+        String packageName;
+        Object background;
+        DataModel(String packageName) { this.packageName = packageName; }
+    }
+    static class GetterOnlyDataModel {
+        private final MediaSession.Token t = null;
+        public MediaSession.Token getToken() { return t; }
+    }
+    static class BadDataModel {
+        String packageName;
+    }
+    static class StandardSession implements SessionModel {
+        DataModel $dataModel;
+        final String pkg;
+        StandardSession(DataModel d, String pkg) { $dataModel = d; this.pkg = pkg; }
+        @Override public String getPackageName() { return pkg; }
+    }
+    static class RenamedSession implements SessionModel {
+        Object wrappedData;
+        final String pkg;
+        RenamedSession(Object d, String pkg) { wrappedData = d; this.pkg = pkg; }
+        @Override public String getPackageName() { return pkg; }
+    }
+    static class ArbitraryCard implements CardModel {
+        String title;
+        boolean $isCurrentSession;
+        StandardSession $session;
+        ArbitraryCard(String title, boolean marked, StandardSession session) {
+            this.title = title;
+            this.$isCurrentSession = marked;
+            this.$session = session;
+        }
+        @Override public String getTitle() { return "getter:" + title; }
+        @Override public Object getBackground() { return null; }
+    }
+    static class RenamedCard implements CardModel {
+        private final String label;
+        private final Object backingSession;
+        RenamedCard(String label, Object backingSession) {
+            this.label = label;
+            this.backingSession = backingSession;
+        }
+        @Override public String getTitle() { return label; }
+        @Override public Object getBackground() { return null; }
+    }
+
+    @Test public void cardAccessResolvesArbitraryAndRenamedImplementations() throws Exception {
+        SceneMedia.CardAccess access = new SceneMedia.CardAccess(
+                CardModel.class, SessionModel.class, DataModel.class, null);
+        DataModel data = new DataModel("com.example.music");
+        StandardSession session = new StandardSession(data, "com.example.fallback");
+        ArbitraryCard card = new ArbitraryCard("Song A", true, session);
+
+        assertTrue(access.hasSession(card));
+        assertTrue(access.isMarked(card));
+        assertEquals("Song A", access.readTitle(card));
+        assertSame(session, access.readSession(card));
+        assertSame(data, access.readDataModel(session));
+        assertEquals("com.example.music", access.readPackage(data, session));
+        assertNull(access.readToken(data));
+
+        DataModel noPkg = new DataModel("");
+        RenamedSession renamedSession = new RenamedSession(noPkg, "com.example.getter");
+        RenamedCard renamedCard = new RenamedCard("Song B", renamedSession);
+
+        assertTrue(access.hasSession(renamedCard));
+        assertFalse(access.isMarked(renamedCard));
+        assertEquals("Song B", access.readTitle(renamedCard));
+        assertSame(renamedSession, access.readSession(renamedCard));
+        assertSame(noPkg, access.readDataModel(renamedSession));
+        assertEquals("com.example.getter", access.readPackage(noPkg, renamedSession));
+    }
+
+    @Test public void cardAccessAcceptsTokenGetterAndRejectsMissingToken() throws Exception {
+        SceneMedia.CardAccess getterAccess = new SceneMedia.CardAccess(
+                CardModel.class, SessionModel.class, GetterOnlyDataModel.class, null);
+        assertNull(getterAccess.readToken(new GetterOnlyDataModel()));
+        assertThrows(NoSuchFieldException.class, () -> new SceneMedia.CardAccess(
+                CardModel.class, SessionModel.class, BadDataModel.class, null));
+    }
+
+    // --- PixelReflect fixtures ---
+    static class BaseFloatState {
+        private float value = 1.5f;
+        public float getFloatValue() { return value; }
+        public void setFloatValue(float v) { value = v; }
+    }
+    static class SubFloatState extends BaseFloatState {}
+
+    static class CoordsPlain {
+        boolean isAttached() { return true; }
+    }
+    static class CoordsRenamed {
+        boolean isAttached$1() { return true; }
+    }
+    static class BgPlain {
+        private int getActualHeight() { return 42; }
+    }
+    static class BgRenamed {
+        public int getActualHeight$1() { return 84; }
+    }
+    static class DrawScopeSample {
+        long getSize_unused() { return 0L; }
+        public long getSize$NH$jbRc() { return 99L; }
+    }
+    static class PathBase {}
+    static class AndroidPathSub extends PathBase {}
+    static class OutlineWide {
+        final PathBase p;
+        OutlineWide(PathBase p) { this.p = p; }
+    }
+    static class OutlineNarrow {
+        final AndroidPathSub p;
+        OutlineNarrow(AndroidPathSub p) { this.p = p; }
+    }
+
+    @Test public void pixelReflectHandlesSuperclassesSuffixesAndConstructors() throws Exception {
+        SubFloatState state = new SubFloatState();
+        Method getter = PixelReflect.method(SubFloatState.class, "getFloatValue");
+        Method setter = PixelReflect.method(SubFloatState.class, "setFloatValue", float.class);
+        assertEquals(1.5f, (float) getter.invoke(state), 0f);
+        setter.invoke(state, 3.25f);
+        assertEquals(3.25f, (float) getter.invoke(state), 0f);
+
+        assertEquals(true, PixelReflect.methodStartingWith(CoordsPlain.class, "isAttached", boolean.class)
+                .invoke(new CoordsPlain()));
+        assertEquals(true, PixelReflect.methodStartingWith(CoordsRenamed.class, "isAttached", boolean.class)
+                .invoke(new CoordsRenamed()));
+        assertEquals(42, PixelReflect.methodStartingWith(BgPlain.class, "getActualHeight", int.class)
+                .invoke(new BgPlain()));
+        assertEquals(84, PixelReflect.methodStartingWith(BgRenamed.class, "getActualHeight", int.class)
+                .invoke(new BgRenamed()));
+        assertEquals(99L, PixelReflect.methodStartingWith(DrawScopeSample.class, "getSize", long.class)
+                .invoke(new DrawScopeSample()));
+
+        AndroidPathSub arg = new AndroidPathSub();
+        Constructor<?> wide = PixelReflect.constructorAccepting(OutlineWide.class, AndroidPathSub.class);
+        Constructor<?> narrow = PixelReflect.constructorAccepting(OutlineNarrow.class, AndroidPathSub.class);
+        assertSame(arg, ((OutlineWide) wide.newInstance(arg)).p);
+        assertSame(arg, ((OutlineNarrow) narrow.newInstance(arg)).p);
+    }
+
+    // --- SceneColorRoute & defaultMaskSlot fixtures ---
+    static class ColorSamples {
+        static void Short(Object a, Mod mod, Composer c, int ch, int def) {}
+        static void ShortNoDefault(Object a, Mod mod, Composer c, int ch) {}
+        static void Long(Object a1, Object a2, Object a3, Object a4, Object a5,
+                         Object a6, Object a7, Object a8, Object a9, Object a10,
+                         Mod mod, Composer c, int ch1, int ch2, int def) {}
+    }
+
+    @Test public void sceneColorRouteAndDefaultMaskHandling() {
+        List<SceneColorRoute> shortRoutes = SceneColorRoute.find(ColorSamples.class, "Short", Mod.class, Composer.class);
+        assertEquals(1, shortRoutes.size());
+        assertEquals(1, shortRoutes.get(0).slot);
+        assertEquals(4, shortRoutes.get(0).defaultMaskSlot);
+
+        List<SceneColorRoute> noDef = SceneColorRoute.find(ColorSamples.class, "ShortNoDefault", Mod.class, Composer.class);
+        assertEquals(1, noDef.size());
+        assertEquals(-1, noDef.get(0).defaultMaskSlot);
+
+        List<SceneColorRoute> longRoutes = SceneColorRoute.find(ColorSamples.class, "Long", Mod.class, Composer.class);
+        assertEquals(1, longRoutes.size());
+        assertEquals(10, longRoutes.get(0).slot);
+        assertEquals(14, longRoutes.get(0).defaultMaskSlot);
+
+        Object companion = new Mod();
+        Object wrapped = new Mod();
+        int maskWithBit = 1 << 1;
+        List<Object> defaultedArgs = Arrays.asList("x", null, "c", 0, maskWithBit);
+        assertTrue(SceneColors.isDefaulted(defaultedArgs, 1, 4));
+        assertSame(companion, SceneColors.resolveSource(defaultedArgs, 1, true, companion));
+        Object[] replaced = SceneColors.replaceArg(defaultedArgs, 1, 4, true, wrapped);
+        assertSame(wrapped, replaced[1]);
+        assertEquals(0, replaced[4]);
+
+        List<Object> explicitNull = Arrays.asList("x", null, "c", 0, 0);
+        assertFalse(SceneColors.isDefaulted(explicitNull, 1, 4));
+        assertNull(SceneColors.resolveSource(explicitNull, 1, false, companion));
+    }
+
+    // --- PixelPlatform flags fixtures ---
+    public static class FlagsTrue { public static boolean sceneContainer() { return true; } }
+    public static class FlagsFalse { public static boolean sceneContainer() { return false; } }
+    public static class VariantDisabled { public static boolean isEnabledOnVariant = false; }
+    public static class WrapperTrue { public static boolean isEnabled() { return true; } }
+    public static class WrapperFalse { public static boolean isEnabled() { return false; } }
+
+    private static ClassLoader flagLoader(Class<?> flags, Class<?> wrapper) {
+        return new ClassLoader(null) {
+            @Override public Class<?> loadClass(String name) throws ClassNotFoundException {
+                if ("com.android.systemui.Flags".equals(name) && flags != null) return flags;
+                if ("com.android.systemui.scene.shared.flag.SceneContainerFlag".equals(name) && wrapper != null) return wrapper;
+                throw new ClassNotFoundException(name);
+            }
+        };
+    }
+
+    @Test public void pixelPlatformChecksSceneContainerFlags() {
+        assertEquals(Boolean.TRUE, PixelPlatform.sceneEnabled(flagLoader(FlagsTrue.class, null)));
+        assertEquals(Boolean.FALSE, PixelPlatform.sceneEnabled(flagLoader(FlagsFalse.class, null)));
+        assertEquals(Boolean.FALSE, PixelPlatform.sceneEnabled(flagLoader(FlagsTrue.class, VariantDisabled.class)));
+        assertEquals(Boolean.TRUE, PixelPlatform.sceneEnabled(flagLoader(null, WrapperTrue.class)));
+        assertEquals(Boolean.FALSE, PixelPlatform.sceneEnabled(flagLoader(null, WrapperFalse.class)));
+        assertNull(PixelPlatform.sceneEnabled(flagLoader(null, null)));
+
+        assertTrue(PixelPlatform.shouldTryScene(PixelPlatform.AUTO, null));
+        assertTrue(PixelPlatform.shouldTryScene(PixelPlatform.AUTO, Boolean.TRUE));
+        assertFalse(PixelPlatform.shouldTryScene(PixelPlatform.AUTO, Boolean.FALSE));
+        assertFalse(PixelPlatform.shouldTryScene(PixelPlatform.VIEW_ONLY, Boolean.TRUE));
+        assertFalse(PixelPlatform.shouldTryScene(PixelPlatform.UNSUPPORTED, Boolean.TRUE));
+    }
+
+    // --- BouncerState.resolveOptional ---
+    static class LegacyBouncer { private boolean mPrimaryBouncerShowing; }
+    static class StockMonitor { private boolean mPrimaryBouncerIsOrWillBeShowing, mPrimaryBouncerFullyShown; }
+    static class StockBouncer { private StockMonitor mKeyguardUpdateMonitor; }
+
+    @Test public void bouncerResolveOptionalSupportsSceneOnlyStrippedControllers() throws Exception {
+        assertNotNull(BouncerState.resolveOptional(LegacyBouncer.class));
+        assertNotNull(BouncerState.resolveOptional(StockBouncer.class));
+        assertNull(BouncerState.resolveOptional(Object.class));
+    }
+
+    // --- uwuClocks ---
+    @Test public void dockColorsRecognizesUwuClocks() {
+        assertTrue(DockColors.pluginFace("org.uwuaosp.clock.EssentialRenderer"));
+        assertTrue(DockColors.sceneFace("org.uwuaosp.clock.OrbitalRenderer"));
+        assertTrue(DockColors.sceneFace("org.uwuaosp.clock.WeatherRenderer"));
+        assertTrue(DockColors.pluginFace("org.uwuaosp.clock.CustomClockView"));
+        assertFalse(DockColors.sceneFace("org.uwuaosp.clock.ClockControllerImpl"));
+        assertFalse(DockColors.sceneFace("com.example.clock.FakeRenderer"));
+    }
+}

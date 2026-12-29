@@ -141,7 +141,7 @@ public final class PixelEntry extends XposedModule {
                     // One Expandable overload can delegate to another. Decorate only once.
                     inside.set(false);
                     try {
-                        Object[] args=filter.wrap(chain.getArgs(),child.slot);
+                        Object[] args=filter.wrap(chain.getArgs(),child.slot,child.defaultMaskSlot);
                         return args==null ? chain.proceed() : chain.proceed(args);
                     } finally { inside.set(true); }
                 });
@@ -198,15 +198,19 @@ public final class PixelEntry extends XposedModule {
     }
 
     boolean windowBouncerShowing() throws IllegalAccessException {
-        if (windowBouncer==null || shade==null) return false;
-        Object current=windowState.get(shade);
+        if (windowBouncer==null) return false;
+        Object owner=shade;
+        if (owner==null) return pin==null;
+        Object current=windowState.get(owner);
         return current==null || windowBouncer.getBoolean(current);
     }
 
+    private boolean pinActive(Object k) throws IllegalAccessException {
+        return pin!=null && pin.active(k);
+    }
+
     private static Field field(Class<?> c, String name) throws NoSuchFieldException {
-        Field f = c.getDeclaredField(name);
-        f.setAccessible(true);
-        return f;
+        return PixelReflect.field(c, name);
     }
 
     boolean ready() { return keyguard != null && status != null; }
@@ -217,11 +221,11 @@ public final class PixelEntry extends XposedModule {
     boolean credentialTransition() throws IllegalAccessException {
         Object k=keyguard,s=status;
         if (scene!=null) return sceneLockSurface() && !going.getBoolean(k)
-                && (pin.active(k) || windowBouncerShowing());
+                && (pinActive(k) || windowBouncerShowing());
         return k!=null && s!=null && showing.getBoolean(k)
                 && !going.getBoolean(k) && !fading.getBoolean(k) && !occluded.getBoolean(k)
                 && !dozing.getBoolean(s) && !dreaming.getBoolean(s) && state.getInt(s)==1
-                && (pin.active(k) || host!=null && host.bouncer!=null && host.bouncer.isShown());
+                && (pinActive(k) || host!=null && host.bouncer!=null && host.bouncer.isShown());
     }
 
     // Use the native locked-shade transition when SystemUI supplies rows
@@ -266,7 +270,7 @@ public final class PixelEntry extends XposedModule {
             Object k=keyguard;
             return s!=null && k!=null && (state.getInt(s)==2 || state.getInt(s)==1 && inQuickSettings())
                     && showing.getBoolean(k) && !going.getBoolean(k) && !occluded.getBoolean(k)
-                    && !dreaming.getBoolean(s) && !dozing.getBoolean(s) && !pin.active(k)
+                    && !dreaming.getBoolean(s) && !dozing.getBoolean(s) && !pinActive(k)
                     && !windowBouncerShowing() && (!fading.getBoolean(k) || wakeFade.carried());
         }
         return s!=null && state.getInt(s)==2 && !dreaming.getBoolean(s)
@@ -285,7 +289,7 @@ public final class PixelEntry extends XposedModule {
         String blocked=wakeFade.block(showing.getBoolean(k),going.getBoolean(k),fading.getBoolean(k),current);
         if (blocked!=null) return blocked;
         if (occluded.getBoolean(k)) return "occluded";
-        if (pin.active(k)) return "bouncer-guard";
+        if (pinActive(k)) return "bouncer-guard";
         return null;
     }
 
@@ -310,7 +314,7 @@ public final class PixelEntry extends XposedModule {
                     +" dream="+dreaming.getBoolean(s)+" doze="+dozing.getBoolean(s))
                     +(k==null ? " controller=missing" : " showing="+showing.getBoolean(k)
                     +" going="+going.getBoolean(k)+" fading="+fading.getBoolean(k)+" carried="+wakeFade.carried()
-                    +" occluded="+occluded.getBoolean(k)+" guard="+pin.active(k))
+                    +" occluded="+occluded.getBoolean(k)+" guard="+pinActive(k))
                     +(shade==null ? " shade=unknown" : " shade="+inQuickSettings()
                     +" bouncer="+windowBouncerShowing());
         } catch (Throwable t) { return "flags=unavailable"; }
@@ -347,17 +351,21 @@ public final class PixelEntry extends XposedModule {
             ClassLoader loader = p.getDefaultClassLoader();
             Class<?> k = loader.loadClass(HOST+".statusbar.policy.KeyguardStateControllerImpl");
             Class<?> s = loader.loadClass(HOST+".statusbar.StatusBarStateControllerImpl");
+            Boolean sceneFlag = PixelPlatform.sceneEnabled(loader);
             Class<?> root;
-            if (platform==PixelPlatform.VIEW_ONLY) {
-                root=platform.viewRoot(loader);
-                root.getDeclaredMethod("dispatchTouchEvent",android.view.MotionEvent.class);
-            } else {
+            if (PixelPlatform.shouldTryScene(platform, sceneFlag)) {
                 try {
                     root=loader.loadClass(HOST+".scene.ui.view.SceneWindowRootView");
                     loader.loadClass(HOST+".media.remedia.ui.compose.MediaKt");
                     scene=new SceneMedia(loader);
                 } catch (ClassNotFoundException legacy) {
+                    if (Boolean.TRUE.equals(sceneFlag)) throw legacy;
                     root=platform.viewRoot(loader);
+                }
+            } else {
+                root=platform.viewRoot(loader);
+                if (platform==PixelPlatform.VIEW_ONLY) {
+                    root.getDeclaredMethod("dispatchTouchEvent",android.view.MotionEvent.class);
                 }
             }
             // Verify keyguard and PIN state before hooking even optional components.
@@ -365,7 +373,6 @@ public final class PixelEntry extends XposedModule {
             occluded = field(k,"mOccluded");
             going = field(k,"mKeyguardGoingAway");
             fading = field(k,"mKeyguardFadingAway");
-            pin = BouncerState.resolve(k);
             state = field(s,"mState");
             dozing = field(s,"mIsDozing");
             dreaming = field(s,"mIsDreaming");
@@ -383,6 +390,12 @@ public final class PixelEntry extends XposedModule {
                     return result;
                 });
             } catch(Throwable absent) { Log.w(TAG,"Using native media parent to check QS",absent); }
+            if (scene!=null) {
+                pin = BouncerState.resolveOptional(k);
+                if (pin==null && windowBouncer==null) throw new NoSuchFieldException("bouncerShowing");
+            } else {
+                pin = BouncerState.resolve(k);
+            }
             try {
                 Class<?> qs=loader.loadClass(HOST+".shade.QuickSettingsControllerImpl");
                 qsHeight=field(qs,"mExpansionHeight");
@@ -453,10 +466,12 @@ public final class PixelEntry extends XposedModule {
                         if (method.getName().equals("LockscreenElement")) deoptimize(method);
                 } catch (Throwable t) { Log.w(TAG,"Using direct media location",t); }
                 installColors(loader);
-                hook(scene.carousel).intercept(chain -> {
-                    Object[] args=scene.observe(chain.getArgs());
-                    return args==null ? chain.proceed() : chain.proceed(args);
-                });
+                for (SceneRoute.Carousel route:scene.carousels) {
+                    hook(route.method).intercept(chain -> {
+                        Object[] args=scene.observe(route,chain.getArgs());
+                        return args==null ? chain.proceed() : chain.proceed(args);
+                    });
+                }
                 hook(root.getDeclaredConstructor(android.content.Context.class,android.util.AttributeSet.class))
                         .intercept(chain -> {
                     Object result=chain.proceed();
