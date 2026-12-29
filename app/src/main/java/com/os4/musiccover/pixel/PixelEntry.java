@@ -519,7 +519,6 @@ public final class PixelEntry extends XposedModule {
                             deoptimize(method);
                         } else {
                             hook(method).intercept(chain -> {
-                                scene.refreshVisibility();
                                 Object result=chain.proceed();
                                 scene.refreshVisibility();
                                 return result;

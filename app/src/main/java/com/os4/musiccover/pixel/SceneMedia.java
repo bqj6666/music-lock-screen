@@ -37,6 +37,7 @@ final class SceneMedia {
     private SceneLayer layer;
     private Slot currentSlot;
     private boolean controlling;
+    private String lastVisValue="?";
     String label="", pkg="", reason="no-lock-media";
     int count, current;
     MediaSession.Token selected;
@@ -47,32 +48,59 @@ final class SceneMedia {
         catch (ClassNotFoundException ignored) { return null; }
     }
 
-    /** Reads a Compose/Kotlin property via getter, $delegate State field, or plain backing field. */
+    /** Reads a Compose/Kotlin property via getter, $delegate (State or ReadOnlyProperty), or plain field. */
     static final class StateProperty {
+        private static final class DelegateReader {
+            final Class<?> type;
+            final Method method;
+            final int arity;
+            final Field innerField;
+            final Method innerGetter;
+
+            DelegateReader(Class<?> type, Method method, int arity, Field innerField, Method innerGetter) {
+                this.type=type;
+                this.method=method;
+                this.arity=arity;
+                this.innerField=innerField;
+                this.innerGetter=innerGetter;
+            }
+        }
+
         final Method getter;
         final Field delegateField, plainField;
         private final Method stateGetValue;
+        private final Class<?> stateInterface;
+        private final Object kPropertyProxy;
+        private volatile DelegateReader cachedReader;
         final String source;
 
         private StateProperty(Method getter, Field delegateField, Field plainField,
-                              Method stateGetValue, String source) {
+                              Method stateGetValue, Class<?> stateInterface, Object kPropertyProxy,
+                              String source) {
             this.getter=getter;
             this.delegateField=delegateField;
             this.plainField=plainField;
             this.stateGetValue=stateGetValue;
+            this.stateInterface=stateInterface;
+            this.kPropertyProxy=kPropertyProxy;
             this.source=source;
         }
 
         private static StateProperty none() {
-            return new StateProperty(null,null,null,null,"none");
+            return new StateProperty(null,null,null,null,null,null,"none");
         }
 
         static StateProperty resolve(Class<?> owner, String getterName, String delegateName,
                                      String plainName, Class<?> stateInterface) {
+            return resolve(owner,getterName,delegateName,plainName,stateInterface,null);
+        }
+
+        static StateProperty resolve(Class<?> owner, String getterName, String delegateName,
+                                     String plainName, Class<?> stateInterface, Object kPropertyProxy) {
             if (owner==null) return none();
             if (getterName!=null) {
                 Method m=PixelReflect.optionalMethod(owner,getterName);
-                if (m!=null) return new StateProperty(m,null,null,null,"method");
+                if (m!=null) return new StateProperty(m,null,null,null,stateInterface,kPropertyProxy,"method");
             }
             if (delegateName!=null) {
                 Field df=PixelReflect.optionalField(owner,delegateName);
@@ -81,32 +109,132 @@ final class SceneMedia {
                     if (gv==null && stateInterface!=null) {
                         gv=PixelReflect.optionalMethod(stateInterface,"getValue");
                     }
-                    return new StateProperty(null,df,null,gv,"delegate");
+                    return new StateProperty(null,df,null,gv,stateInterface,kPropertyProxy,"delegate");
                 }
             }
             if (plainName!=null) {
                 Field pf=PixelReflect.optionalField(owner,plainName);
-                if (pf!=null) return new StateProperty(null,null,pf,null,"field");
+                if (pf!=null) return new StateProperty(null,null,pf,null,stateInterface,kPropertyProxy,"field");
             }
             return none();
         }
 
         boolean isAvailable() { return getter!=null || delegateField!=null || plainField!=null; }
 
+        private static Method findMethodWithArity(Class<?> type, String name, int arity) {
+            Method fallback=null;
+            for (Class<?> c=type; c!=null && c!=Object.class; c=c.getSuperclass()) {
+                for (Method m:c.getDeclaredMethods()) {
+                    if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                    if (!m.getName().equals(name) || m.getParameterCount()!=arity) continue;
+                    m.setAccessible(true);
+                    if (!m.isBridge() && !java.lang.reflect.Modifier.isAbstract(m.getModifiers())) return m;
+                    if (fallback==null) fallback=m;
+                }
+            }
+            for (Method m:type.getMethods()) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                if (!m.getName().equals(name) || m.getParameterCount()!=arity) continue;
+                m.setAccessible(true);
+                if (!m.isBridge() && !java.lang.reflect.Modifier.isAbstract(m.getModifiers())) return m;
+                if (fallback==null) fallback=m;
+            }
+            return fallback;
+        }
+
+        private Object invokeTwoArg(Method m, Object state, Object instance) throws ReflectiveOperationException {
+            Class<?>[] params=m.getParameterTypes();
+            if (params[0].isPrimitive()) throw new IllegalArgumentException("primitive receiver");
+            Object first=(instance==null || params[0].isInstance(instance)) ? instance : null;
+            Object second=(kPropertyProxy!=null && params[1].isInstance(kPropertyProxy)) ? kPropertyProxy : null;
+            return m.invoke(state,first,second);
+        }
+
+        private DelegateReader findInnerStateField(Object state, Object instance) {
+            for (Class<?> c=state.getClass(); c!=null && c!=Object.class; c=c.getSuperclass()) {
+                for (Field f:c.getDeclaredFields()) {
+                    if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                    if (f.getName().equals("this$0")) continue;
+                    Class<?> ft=f.getType();
+                    if (ft.isPrimitive() || ft.isArray() || ft.isEnum()
+                            || ft==String.class || ft==Class.class
+                            || ft==Boolean.class || ft==Character.class
+                            || Number.class.isAssignableFrom(ft)) continue;
+                    try {
+                        f.setAccessible(true);
+                        Object inner=f.get(state);
+                        if (inner==null || inner==state || inner==instance) continue;
+                        Method ig=findMethodWithArity(inner.getClass(),"getValue",0);
+                        if (ig==null) ig=findMethodWithArity(inner.getClass(),"getIntValue",0);
+                        if (ig==null && stateInterface!=null && stateInterface.isInstance(inner)) {
+                            ig=PixelReflect.optionalMethod(stateInterface,"getValue");
+                        }
+                        if (ig!=null) return new DelegateReader(state.getClass(),null,-1,f,ig);
+                    } catch (IllegalAccessException ignored) {}
+                }
+            }
+            return null;
+        }
+
+        private Object readDelegate(Object state, Object instance) throws ReflectiveOperationException {
+            Class<?> cls=state.getClass();
+            DelegateReader reader=cachedReader;
+            if (reader!=null && reader.type==cls) {
+                if (reader.arity==0) return reader.method.invoke(state);
+                if (reader.arity==2) {
+                    try { return invokeTwoArg(reader.method,state,instance); }
+                    catch (Throwable ignored) { cachedReader=null; }
+                } else if (reader.arity==-1) {
+                    Object inner=reader.innerField.get(state);
+                    if (inner!=null && reader.innerGetter.getDeclaringClass().isInstance(inner)) {
+                        return reader.innerGetter.invoke(inner);
+                    }
+                    cachedReader=null;
+                }
+            }
+            // 1. 0-arg getValue() (Compose State)
+            if (stateGetValue!=null && stateGetValue.getDeclaringClass().isInstance(state)) {
+                cachedReader=new DelegateReader(cls,stateGetValue,0,null,null);
+                return stateGetValue.invoke(state);
+            }
+            Method m0=findMethodWithArity(cls,"getValue",0);
+            if (m0!=null) {
+                cachedReader=new DelegateReader(cls,m0,0,null,null);
+                return m0.invoke(state);
+            }
+            // 2. 0-arg getIntValue() (Compose IntState)
+            Method mi=findMethodWithArity(cls,"getIntValue",0);
+            if (mi!=null) {
+                cachedReader=new DelegateReader(cls,mi,0,null,null);
+                return mi.invoke(state);
+            }
+            // 3. 2-arg getValue(thisRef, property) (kotlin.properties.ReadOnlyProperty from Hydrator)
+            Method m2=findMethodWithArity(cls,"getValue",2);
+            if (m2!=null) {
+                try {
+                    Object value=invokeTwoArg(m2,state,instance);
+                    cachedReader=new DelegateReader(cls,m2,2,null,null);
+                    return value;
+                } catch (Throwable ignored) {}
+            }
+            // 4. 1-hop captured State field inside ReadOnlyProperty lambda
+            DelegateReader innerReader=findInnerStateField(state,instance);
+            if (innerReader!=null) {
+                Object inner=innerReader.innerField.get(state);
+                if (inner!=null && innerReader.innerGetter.getDeclaringClass().isInstance(inner)) {
+                    cachedReader=innerReader;
+                    return innerReader.innerGetter.invoke(inner);
+                }
+            }
+            return null;
+        }
+
         Object read(Object instance) throws ReflectiveOperationException {
             if (instance==null) return null;
             if (getter!=null) return getter.invoke(instance);
             if (delegateField!=null) {
                 Object state=delegateField.get(instance);
-                if (state==null) return null;
-                if (stateGetValue!=null && stateGetValue.getDeclaringClass().isInstance(state)) {
-                    return stateGetValue.invoke(state);
-                }
-                Method gv=PixelReflect.optionalMethod(state.getClass(),"getValue");
-                if (gv!=null) return gv.invoke(state);
-                Method iv=PixelReflect.optionalMethod(state.getClass(),"getIntValue");
-                if (iv!=null) return iv.invoke(state);
-                return state;
+                return state==null ? null : readDelegate(state,instance);
             }
             if (plainField!=null) return plainField.get(instance);
             return null;
@@ -450,9 +578,23 @@ final class SceneMedia {
 
     SceneMedia(ClassLoader loader) throws ReflectiveOperationException {
         Class<?> stateType=optionalClass(loader,"androidx.compose.runtime.State");
+        Class<?> kPropertyType=optionalClass(loader,"kotlin.reflect.KProperty");
+        Object kPropertyProxy=null;
+        if (kPropertyType!=null && kPropertyType.isInterface()) {
+            kPropertyProxy=Proxy.newProxyInstance(kPropertyType.getClassLoader(),
+                    new Class<?>[]{kPropertyType},(proxy,method,args) -> {
+                        switch (method.getName()) {
+                            case "hashCode": return System.identityHashCode(proxy);
+                            case "equals": return args!=null && args.length==1 && proxy==args[0];
+                            case "toString": return "isMediaVisible";
+                            case "getName": return "isMediaVisible";
+                            default: return null;
+                        }
+                    });
+        }
         keyguardViewModel=optionalClass(loader,"com.android.systemui.keyguard.ui.viewmodel.KeyguardMediaViewModel");
         visibilityProp=StateProperty.resolve(keyguardViewModel,"isMediaVisible",
-                "isMediaVisible$delegate","isMediaVisible",stateType);
+                "isMediaVisible$delegate","isMediaVisible",stateType,kPropertyProxy);
         visibility=visibilityProp.getter;
         Class<?> uiBehavior=optionalClass(loader,UI+"compose.MediaUiBehavior");
         Field bField=keyguardViewModel==null ? null : PixelReflect.optionalField(keyguardViewModel,"mediaUiBehavior");
@@ -466,21 +608,21 @@ final class SceneMedia {
                 : behaviorGetter!=null ? behaviorGetter.getReturnType()
                 : uiBehavior!=null ? uiBehavior : loader.loadClass(UI+"compose.MediaUiBehavior");
         Class<?> vm=loader.loadClass(UI+"viewmodel.MediaViewModel");
-        StateProperty resolvedCards=StateProperty.resolve(vm,"getCards","cards$delegate","cards",stateType);
+        StateProperty resolvedCards=StateProperty.resolve(vm,"getCards","cards$delegate","cards",stateType,kPropertyProxy);
         if (!resolvedCards.isAvailable()) {
-            resolvedCards=StateProperty.resolve(vm,null,null,"latestVersion",stateType);
+            resolvedCards=StateProperty.resolve(vm,null,null,"latestVersion",stateType,kPropertyProxy);
         }
         if (!resolvedCards.isAvailable()) throw new NoSuchMethodException(vm.getName()+".getCards");
         cardsProp=resolvedCards;
         StateProperty resolvedIndex=StateProperty.resolve(vm,"getCurrentIndex",
-                "currentIndex$delegate","currentIndex",stateType);
+                "currentIndex$delegate","currentIndex",stateType,kPropertyProxy);
         if (!resolvedIndex.isAvailable()) {
             resolvedIndex=StateProperty.resolve(vm,null,"selectedCardIndex$delegate",
-                    "latestCurrentIndex",stateType);
+                    "latestCurrentIndex",stateType,kPropertyProxy);
         }
         indexProp=resolvedIndex;
         carouselVisibleProp=StateProperty.resolve(vm,"isCarouselVisible",
-                "isCarouselVisible$delegate","isCarouselVisible",stateType);
+                "isCarouselVisible$delegate","isCarouselVisible",stateType,kPropertyProxy);
         Class<?> cardModel=optionalClass(loader,UI+"viewmodel.MediaCardViewModel");
         Class<?> sessionModel=optionalClass(loader,"com.android.systemui.media.remedia.domain.model.MediaSessionModel");
         Class<?> dataModel=optionalClass(loader,"com.android.systemui.media.remedia.data.model.MediaDataModel");
@@ -543,7 +685,13 @@ final class SceneMedia {
 
     private boolean readOwnerVisible(Object owner) throws ReflectiveOperationException {
         if (owner==null || !visibilityProp.isAvailable()) return true;
-        return Boolean.TRUE.equals(visibilityProp.read(owner));
+        Object val=visibilityProp.read(owner);
+        if (val instanceof Boolean b) {
+            lastVisValue=b ? "true" : "false";
+            return b;
+        }
+        lastVisValue=val==null ? "null" : val.getClass().getSimpleName();
+        return true;
     }
 
     private Object callBounds(Object node, boolean clipped) throws ReflectiveOperationException {
@@ -819,7 +967,7 @@ final class SceneMedia {
                 +" lock="+lockCalls+" carousel="+carouselCalls+" matched="+boundCalls
                 +" layer="+(layer==null ? "absent" : canMove() ? "ready" :
                 binding()!=null && binding().failed ? "failed" : "idle")+" shift="+applied()
-                +" vis="+visibilityProp.source+" cards="+cardsProp.source+" idx="+indexProp.source;
+                +" vis="+visibilityProp.source+"("+lastVisValue+") cards="+cardsProp.source+" idx="+indexProp.source;
     }
 
     private int page(List<?> pages,int i) throws IllegalAccessException {

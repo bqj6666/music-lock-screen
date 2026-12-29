@@ -474,4 +474,74 @@ public class UwuAospCompatibilityTest {
         assertFalse(missing.isAvailable());
         assertNull(missing.read(new Object()));
     }
+
+    // --- Hydrator ReadOnlyProperty & captured State delegate fixtures ---
+    interface FakeKProperty { String getName(); }
+    interface FakeReadOnlyProperty { Object getValue(Object thisRef, FakeKProperty property); }
+    static class NullablePropDelegate implements FakeReadOnlyProperty {
+        final FakeBoolState backing;
+        NullablePropDelegate(FakeBoolState backing) { this.backing = backing; }
+        @Override public Object getValue(Object thisRef, FakeKProperty property) { return backing.getValue(); }
+    }
+    static class NonNullPropDelegate implements FakeReadOnlyProperty {
+        final FakeBoolState backing;
+        NonNullPropDelegate(FakeBoolState backing) { this.backing = backing; }
+        @Override public Object getValue(Object thisRef, FakeKProperty property) {
+            if (property == null) throw new NullPointerException("property required");
+            return backing.getValue();
+        }
+    }
+    static class CapturedLambdaDelegate {
+        final FakeBoolState f$0;
+        CapturedLambdaDelegate(FakeBoolState backing) { this.f$0 = backing; }
+    }
+    static class UnreadableDelegate {}
+    static class ReadOnlyDelegateOwner {
+        final Object isMediaVisible$delegate;
+        ReadOnlyDelegateOwner(Object d) { this.isMediaVisible$delegate = d; }
+    }
+
+    @Test public void statePropertyUnwrapsReadOnlyPropertyAndCapturedStateDelegates() throws Exception {
+        Object kPropProxy = java.lang.reflect.Proxy.newProxyInstance(
+                FakeKProperty.class.getClassLoader(),
+                new Class<?>[]{FakeKProperty.class},
+                (p, m, a) -> "getName".equals(m.getName()) ? "isMediaVisible" : null);
+
+        // 2-arg ReadOnlyProperty accepting null KProperty
+        FakeBoolState s1 = new FakeBoolState(true);
+        ReadOnlyDelegateOwner o1 = new ReadOnlyDelegateOwner(new NullablePropDelegate(s1));
+        SceneMedia.StateProperty p1 = SceneMedia.StateProperty.resolve(
+                ReadOnlyDelegateOwner.class, "isMediaVisible", "isMediaVisible$delegate",
+                "isMediaVisible", FakeState.class, null);
+        assertEquals(Boolean.TRUE, p1.read(o1));
+        s1.v = false;
+        assertEquals(Boolean.FALSE, p1.read(o1));
+
+        // 2-arg ReadOnlyProperty requiring non-null KProperty proxy
+        FakeBoolState s2 = new FakeBoolState(true);
+        ReadOnlyDelegateOwner o2 = new ReadOnlyDelegateOwner(new NonNullPropDelegate(s2));
+        SceneMedia.StateProperty p2 = SceneMedia.StateProperty.resolve(
+                ReadOnlyDelegateOwner.class, "isMediaVisible", "isMediaVisible$delegate",
+                "isMediaVisible", FakeState.class, kPropProxy);
+        assertEquals(Boolean.TRUE, p2.read(o2));
+        s2.v = false;
+        assertEquals(Boolean.FALSE, p2.read(o2));
+
+        // Devirtualized lambda with no getValue method, only captured f$0 State field
+        FakeBoolState s3 = new FakeBoolState(true);
+        ReadOnlyDelegateOwner o3 = new ReadOnlyDelegateOwner(new CapturedLambdaDelegate(s3));
+        SceneMedia.StateProperty p3 = SceneMedia.StateProperty.resolve(
+                ReadOnlyDelegateOwner.class, "isMediaVisible", "isMediaVisible$delegate",
+                "isMediaVisible", FakeState.class, kPropProxy);
+        assertEquals(Boolean.TRUE, p3.read(o3));
+        s3.v = false;
+        assertEquals(Boolean.FALSE, p3.read(o3));
+
+        // Unreadable delegate returns null instead of raw object
+        ReadOnlyDelegateOwner o4 = new ReadOnlyDelegateOwner(new UnreadableDelegate());
+        SceneMedia.StateProperty p4 = SceneMedia.StateProperty.resolve(
+                ReadOnlyDelegateOwner.class, "isMediaVisible", "isMediaVisible$delegate",
+                "isMediaVisible", FakeState.class, kPropProxy);
+        assertNull(p4.read(o4));
+    }
 }
