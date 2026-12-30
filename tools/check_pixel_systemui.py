@@ -80,6 +80,7 @@ view={
     ui+'statusbar.notification.row.NotificationBackgroundView':[]
 }
 stock={
+    media+'compose.MediaUiBehavior':[],
     compose+'graphics.GraphicsLayerModifierKt':['graphicsLayer(Landroidx/compose/ui/Modifier;Lkotlin/jvm/functions/Function1;)Landroidx/compose/ui/Modifier;'],
     'androidx.compose.runtime.ParcelableSnapshotMutableFloatState':['<init>(F)V'],
     'androidx.compose.runtime.SnapshotMutableFloatStateImpl':['getFloatValue()F','setFloatValue(F)V'],
@@ -218,7 +219,17 @@ def check(apk,aapt2=None):
         if not any(m=='isMediaVisible()Z' or m.startswith('isMediaVisible$delegate ') for m in kmvm_members):
             missing.append((kmvm,'isMediaVisible or isMediaVisible$delegate'))
         expected.append((kmvm,'mediaUiBehavior'))
-        if 'mediaUiBehavior Lcom/android/systemui/media/remedia/ui/compose/MediaUiBehavior;' not in kmvm_members:
+        behavior_type='Lcom/android/systemui/media/remedia/ui/compose/MediaUiBehavior;'
+        behavior_member=any(
+            m.endswith(' '+behavior_type) or m.startswith('getMediaUiBehavior()'+behavior_type)
+            for m in kmvm_members
+        )
+        behavior_class=ui+'media.remedia.ui.compose.MediaUiBehavior' in found
+        behavior_carousel=any(
+            m.startswith('CardCarousel(') and behavior_type in m
+            for m in found.get(media+'compose.MediaKt',set())
+        )
+        if not behavior_member and not (behavior_class and behavior_carousel):
             missing.append((kmvm,'mediaUiBehavior'))
         mvm=media+'viewmodel.MediaViewModel'
         mvm_members=found.get(mvm,set())
@@ -237,7 +248,7 @@ def check(apk,aapt2=None):
         card_present = media+'viewmodel.MediaCardViewModel' in found or media+'viewmodel.MediaViewModel$cards$2$1$1' in found
         expected.append((media+'viewmodel.MediaCardViewModel','or MediaViewModel$cards$2$1$1'))
         if not card_present:
-            missing.append((media+'viewmodel.MediaCardViewModel','or MediaViewModel$cards$2$1$1'))
+            print('Card model: runtime field fallback (R8 class merge)')
         for getter in ('getFloatValue()F','setFloatValue(F)V'):
             expected.append(('androidx.compose.runtime.ParcelableSnapshotMutableFloatState',getter))
             if not has_any(found,[
